@@ -1,0 +1,70 @@
+# GitLab CI for llm-se-bench: port of .github/workflows/ci.yml (+ the free part of regression.yml).
+# Runs fully offline: no API keys, dry-run only, nothing is spent.
+
+stages: [security, test, smoke]
+
+include:
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+default:
+  cache: { key: pip, paths: [.cache/pip] }
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+security-sweep:
+  stage: security
+  image: python:3.11-slim
+  variables:
+    GIT_DEPTH: "0"   # the history scan needs full history
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq git >/dev/null
+  script:
+    - python scripts/security_sweep.py
+
+test:
+  stage: test
+  image: python:${PY}-slim
+  parallel:
+    matrix:
+      - PY: ["3.10", "3.12"]
+  before_script:
+    - pip install --upgrade pip
+    - pip install -e ".[dev,mcp]"
+  script:
+    - ruff check .
+    - pytest -q --tb=short
+    - llm-se-bench datasets validate --dataset all
+
+prompt-gate:
+  # Changing a prompt is allowed but must be declared: shows as a warning, never blocks.
+  stage: test
+  image: python:3.11-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  allow_failure: true
+  script:
+    - python scripts/regression_gate.py --baseline results/2026-10-run --check-prompts --markdown gate.md
+  artifacts:
+    when: always
+    paths: [gate.md]
+
+smoke:
+  stage: smoke
+  image: python:3.11-slim
+  before_script:
+    - pip install --upgrade pip
+    - pip install -e ".[dev,mcp]"
+  script:
+    - llm-se-bench run --dataset humaneval --models claude --limit 3 --dry-run --output-dir /tmp/smoke-results
+    - test -s /tmp/smoke-results/humaneval-java/claude-sonnet-4-6/results.jsonl
+    - python -m mcp_servers --self-test
+    - llm-se-bench agent run --dataset defects4j --limit 2 --model claude --dry-run --output-dir /tmp/smoke-trajectories
+    - test -s /tmp/smoke-trajectories/index.jsonl
